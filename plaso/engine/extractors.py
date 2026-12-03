@@ -1,6 +1,8 @@
 """Extractor classes, used to extract information from sources."""
 
 import copy
+import logging
+import os
 
 import pysigscan
 
@@ -14,6 +16,87 @@ from plaso.lib import definitions
 from plaso.lib import errors
 from plaso.parsers import interface as parsers_interface
 from plaso.parsers import manager as parsers_manager
+
+
+class _HeadBufferedFileObject:
+    """Lazy 64 KiB head-buffer wrapper for dfVFS file-like objects.
+
+    Avoids 30+ redundant dfVFS/libfs/image header reads when probing a single
+    file against multiple non-signature parsers. Reads past the cached head
+    transparently synchronize and delegate to the underlying file object.
+    """
+
+    _HEAD_BUFFER_SIZE = 65536
+
+    def __init__(self, file_object):
+        self._file_object = file_object
+        self._size = file_object.get_size()
+        self._offset = 0
+        self._head_buf = None
+        self._underlying_offset = None
+
+    def _EnsureHeadBuffer(self):
+        if self._head_buf is None:
+            self._file_object.seek(0, os.SEEK_SET)
+            to_read = min(self._HEAD_BUFFER_SIZE, self._size) if self._size else self._HEAD_BUFFER_SIZE
+            self._head_buf = self._file_object.read(to_read) or b""
+            self._underlying_offset = len(self._head_buf)
+
+    def get_offset(self):
+        return self._offset
+
+    def tell(self):
+        return self._offset
+
+    def get_size(self):
+        return self._size
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_SET:
+            new_offset = offset
+        elif whence == os.SEEK_CUR:
+            new_offset = self._offset + offset
+        elif whence == os.SEEK_END:
+            new_offset = self._size + offset
+        else:
+            raise ValueError(f"Unsupported whence: {whence!r}")
+
+        if new_offset < 0:
+            raise OSError("Invalid negative seek offset.")
+
+        self._offset = new_offset
+
+    def read(self, size=None):
+        if size is not None and size == 0:
+            return b""
+
+        if self._offset < self._HEAD_BUFFER_SIZE:
+            self._EnsureHeadBuffer()
+            buf_len = len(self._head_buf)
+            if size is None or size < 0:
+                if buf_len >= self._size:
+                    data = self._head_buf[self._offset :]
+                    self._offset = buf_len
+                    return data
+            else:
+                end = self._offset + size
+                if end <= buf_len or buf_len >= self._size:
+                    data = self._head_buf[self._offset : end]
+                    self._offset += len(data)
+                    return data
+
+        if self._underlying_offset != self._offset:
+            self._file_object.seek(self._offset, os.SEEK_SET)
+        if size is None:
+            data = self._file_object.read()
+        else:
+            data = self._file_object.read(size)
+        self._offset += len(data)
+        self._underlying_offset = self._offset
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._file_object, name)
 
 
 class EventDataExtractor:
@@ -205,11 +288,12 @@ class EventDataExtractor:
             result = self._PARSE_RESULT_FAILURE
 
         except errors.WrongParser as exception:
-            display_name = parser_mediator.GetDisplayName(file_entry=file_entry)
-            logger.debug(
-                f"{parser.NAME:s} unable to parse file: {display_name:s} with error: "
-                f"{exception!s}"
-            )
+            if logger._logger.isEnabledFor(logging.DEBUG):
+                display_name = parser_mediator.GetDisplayName(file_entry=file_entry)
+                logger.debug(
+                    f"{parser.NAME:s} unable to parse file: {display_name:s} with error: "
+                    f"{exception!s}"
+                )
             result = self._PARSE_RESULT_UNSUPPORTED
 
         parser_mediator.SampleMemoryUsage(parser.NAME)
@@ -240,6 +324,7 @@ class EventDataExtractor:
           RuntimeError: if the parser object is missing.
         """
         parse_results = self._PARSE_RESULT_UNSUPPORTED
+        debug_enabled = logger._logger.isEnabledFor(logging.DEBUG)
         for parser_name in parser_names:
             parser = self._parsers.get(parser_name)
             if not parser:
@@ -250,13 +335,14 @@ class EventDataExtractor:
                     parse_results = self._PARSE_RESULT_SUCCESS
                     continue
 
-            display_name = parser_mediator.GetDisplayName(file_entry=file_entry)
-            logger.debug(
-                (
-                    f"[ParseFileEntryWithParsers] parsing file: {display_name:s} with "
-                    f"parser: {parser_name:s}"
+            if debug_enabled:
+                display_name = parser_mediator.GetDisplayName(file_entry=file_entry)
+                logger.debug(
+                    (
+                        f"[ParseFileEntryWithParsers] parsing file: {display_name:s} with "
+                        f"parser: {parser_name:s}"
+                    )
                 )
-            )
 
             parse_result = self._ParseFileEntryWithParser(
                 parser_mediator, parser, file_entry, file_object=file_object
@@ -301,11 +387,20 @@ class EventDataExtractor:
                 parse_with_non_sigscan_parsers = False
 
         if parse_with_non_sigscan_parsers:
+            non_sig_file_object = file_object
+            if (
+                len(self._non_sigscan_parser_names) > 1
+                and hasattr(file_object, "read")
+                and hasattr(file_object, "seek")
+                and hasattr(file_object, "get_size")
+            ):
+                non_sig_file_object = _HeadBufferedFileObject(file_object)
+
             self._ParseFileEntryWithParsers(
                 parser_mediator,
                 self._non_sigscan_parser_names,
                 file_entry,
-                file_object=file_object,
+                file_object=non_sig_file_object,
             )
 
         if self._force_parser and self._usnjrnl_parser:

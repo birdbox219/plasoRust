@@ -32,8 +32,9 @@ And is moving to support:
 
 This fork adds an optional PyO3 Rust acceleration module (`_plaso_rust`) that speeds up
 storage writes, JSON serialization, `zlib-rs` compression, event hashing, multi-process
-task merging, and timelining (**2×–3× faster end-to-end** on event-heavy images) while
-maintaining **100% plugin and `.plaso` storage format compatibility**.
+task merging, timelining, and Windows Registry (`winreg_default`) traversal
+(**up to ~5× faster end-to-end** on event-heavy Windows images) while maintaining
+**100% plugin and `.plaso` storage format compatibility**.
 
 #### Installation
 

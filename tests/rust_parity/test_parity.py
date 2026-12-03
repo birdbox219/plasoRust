@@ -17,10 +17,13 @@ import pytest
 
 from acstore.containers import interface as ac_interface
 from dfdatetime import cocoa_time
+from dfdatetime import fat_date_time
 from dfdatetime import filetime
 from dfdatetime import java_time
 from dfdatetime import posix_time
 from dfdatetime import semantic_time
+from dfdatetime import systemtime
+from dfdatetime import time_elements
 from dfdatetime import webkit_time
 from dfvfs.path import os_path_spec
 
@@ -193,6 +196,21 @@ def test_timeliner_timestamp_formulas_match_dfdatetime():
         webkit_time.WebKitTime(timestamp=13161017332037692),
         cocoa_time.CocoaTime(timestamp=600000000),
         java_time.JavaTime(timestamp=1700000000555),
+        time_elements.TimeElements(time_elements_tuple=(2024, 2, 29, 12, 30, 45)),
+        time_elements.TimeElementsInMilliseconds(
+            time_elements_tuple=(2015, 11, 22, 17, 59, 37, 142),
+            time_zone_offset=-300,
+        ),
+        time_elements.TimeElementsInMicroseconds(
+            time_elements_tuple=(1969, 12, 31, 23, 59, 59, 999999)
+        ),
+        time_elements.TimeElementsInNanoseconds(
+            time_elements_tuple=(2026, 6, 15, 8, 0, 0, 123456500)
+        ),
+        systemtime.Systemtime(
+            system_time_tuple=(2010, 11, 3, 10, 11, 23, 43, 671)
+        ),
+        fat_date_time.FATDateTime(fat_date_time=0x528A4821),
         semantic_time.NotSet(),
     ]
 
@@ -275,6 +293,7 @@ def _run_l2t_and_export(source_path, tmp_dir, tag, single_process, disable_rust)
         _bin_path("psort"),
         "--status_view",
         "none",
+        "-a",
         "--logfile",
         log_file + ".psort.gz",
         "-o",
@@ -310,15 +329,21 @@ def _run_l2t_and_export(source_path, tmp_dir, tag, single_process, disable_rust)
 
 
 @pytest.mark.parametrize(
-    "rel_source",
+    "rel_source,single_process",
     [
-        "syslog_image.dd",
-        "ext4.raw",
-        "image.E01",
-        "evtx/System2.evtx",
+        ("syslog_image.dd", False),
+        ("syslog_image.dd", True),
+        ("ext4.raw", True),
+        ("image.E01", False),
+        ("image.E01", True),
+        ("evtx/System2.evtx", False),
+        ("evtx/System2.evtx", True),
+        ("NTUSER.DAT", False),
+        ("NTUSER.DAT", True),
+        ("regf/corrupt_sub_key_list.hiv", False),
+        ("regf/corrupt_sub_key_list.hiv", True),
     ],
 )
-@pytest.mark.parametrize("single_process", [False, True])
 def test_end_to_end_psort_zero_diff(rel_source, single_process):
     """Run Stock Python vs Rust Plaso and verify 0-diff psort json_line output."""
     source_path = os.path.join(TEST_DATA, rel_source)

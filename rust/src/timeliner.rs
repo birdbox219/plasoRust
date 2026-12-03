@@ -31,6 +31,63 @@ pub enum FastTimestampResult {
     Fallback,
 }
 
+/// Exact days since 1970-01-01 (proleptic Gregorian calendar, Howard Hinnant).
+#[inline]
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day > max_day {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+#[inline]
+fn seconds_from_ymdhms(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<i128> {
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=59).contains(&second) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)? as i128;
+    Some(days * 86_400 + (hour as i128) * 3_600 + (minute as i128) * 60 + (second as i128))
+}
+
+fn extract_i64_slice(arr: &[Value], expected_len: usize) -> Option<[i64; 8]> {
+    if arr.len() != expected_len || expected_len > 8 {
+        return None;
+    }
+    let mut out = [0i64; 8];
+    for (i, v) in arr.iter().enumerate() {
+        out[i] = v.as_i64()?;
+    }
+    Some(out)
+}
+
 /// Convert a JSON `DateTimeValues` object to a Plaso microsecond timestamp.
 ///
 /// `allow_utc_local_time`: true only when the effective timezone for this event
@@ -134,6 +191,112 @@ pub fn convert_datetime_json(
                 None => return FastTimestampResult::Fallback,
             };
             (ts - COCOA_TO_POSIX_SECS - tz_offset_min * 60) * 1_000_000
+        }
+        "TimeElements" => {
+            let arr = match dt_obj.get("time_elements_tuple").and_then(Value::as_array) {
+                Some(a) => a,
+                None => return FastTimestampResult::Fallback,
+            };
+            let e = match extract_i64_slice(arr, 6) {
+                Some(v) => v,
+                None => return FastTimestampResult::Fallback,
+            };
+            let secs = match seconds_from_ymdhms(e[0], e[1], e[2], e[3], e[4], e[5]) {
+                Some(s) => s,
+                None => return FastTimestampResult::Fallback,
+            };
+            (secs - tz_offset_min * 60) * 1_000_000
+        }
+        "TimeElementsInMilliseconds" => {
+            let arr = match dt_obj.get("time_elements_tuple").and_then(Value::as_array) {
+                Some(a) => a,
+                None => return FastTimestampResult::Fallback,
+            };
+            let e = match extract_i64_slice(arr, 7) {
+                Some(v) => v,
+                None => return FastTimestampResult::Fallback,
+            };
+            if !(0..=999).contains(&e[6]) {
+                return FastTimestampResult::Fallback;
+            }
+            let secs = match seconds_from_ymdhms(e[0], e[1], e[2], e[3], e[4], e[5]) {
+                Some(s) => s,
+                None => return FastTimestampResult::Fallback,
+            };
+            (secs - tz_offset_min * 60) * 1_000_000 + (e[6] as i128) * 1_000
+        }
+        "TimeElementsInMicroseconds" => {
+            let arr = match dt_obj.get("time_elements_tuple").and_then(Value::as_array) {
+                Some(a) => a,
+                None => return FastTimestampResult::Fallback,
+            };
+            let e = match extract_i64_slice(arr, 7) {
+                Some(v) => v,
+                None => return FastTimestampResult::Fallback,
+            };
+            if !(0..=999_999).contains(&e[6]) {
+                return FastTimestampResult::Fallback;
+            }
+            let secs = match seconds_from_ymdhms(e[0], e[1], e[2], e[3], e[4], e[5]) {
+                Some(s) => s,
+                None => return FastTimestampResult::Fallback,
+            };
+            (secs - tz_offset_min * 60) * 1_000_000 + (e[6] as i128)
+        }
+        "TimeElementsInNanoseconds" => {
+            let arr = match dt_obj.get("time_elements_tuple").and_then(Value::as_array) {
+                Some(a) => a,
+                None => return FastTimestampResult::Fallback,
+            };
+            let e = match extract_i64_slice(arr, 7) {
+                Some(v) => v,
+                None => return FastTimestampResult::Fallback,
+            };
+            if !(0..=999_999_999).contains(&e[6]) {
+                return FastTimestampResult::Fallback;
+            }
+            let secs = match seconds_from_ymdhms(e[0], e[1], e[2], e[3], e[4], e[5]) {
+                Some(s) => s,
+                None => return FastTimestampResult::Fallback,
+            };
+            let total_ns = (secs - tz_offset_min * 60) * 1_000_000_000 + (e[6] as i128);
+            div_round_half_up(total_ns, 1_000)
+        }
+        "Systemtime" => {
+            let arr = match dt_obj.get("system_time_tuple").and_then(Value::as_array) {
+                Some(a) => a,
+                None => return FastTimestampResult::Fallback,
+            };
+            let e = match extract_i64_slice(arr, 8) {
+                Some(v) => v,
+                None => return FastTimestampResult::Fallback,
+            };
+            // [year, month, day_of_week, day_of_month, hours, minutes, seconds, milliseconds]
+            if !(0..=999).contains(&e[7]) {
+                return FastTimestampResult::Fallback;
+            }
+            let secs = match seconds_from_ymdhms(e[0], e[1], e[3], e[4], e[5], e[6]) {
+                Some(s) => s,
+                None => return FastTimestampResult::Fallback,
+            };
+            (secs - tz_offset_min * 60) * 1_000_000 + (e[7] as i128) * 1_000
+        }
+        "FATDateTime" => {
+            let fat = match dt_obj.get("fat_date_time").and_then(|v| v.as_u64()) {
+                Some(v) if v <= u32::MAX as u64 => v as u32,
+                _ => return FastTimestampResult::Fallback,
+            };
+            let day = (fat & 0x1F) as i64;
+            let month = ((fat >> 5) & 0x0F) as i64;
+            let year = 1980 + (((fat >> 9) & 0x7F) as i64);
+            let second = (((fat >> 16) & 0x1F) * 2) as i64;
+            let minute = ((fat >> 21) & 0x3F) as i64;
+            let hour = ((fat >> 27) & 0x1F) as i64;
+            let secs = match seconds_from_ymdhms(year, month, day, hour, minute, second) {
+                Some(s) => s,
+                None => return FastTimestampResult::Fallback,
+            };
+            (secs - tz_offset_min * 60) * 1_000_000
         }
         _ => return FastTimestampResult::Fallback,
     };
