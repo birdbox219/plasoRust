@@ -1,0 +1,124 @@
+# Build and attach compiled Plaso & _plaso_rust wheels to GitHub Releases.
+name: release_rust_wheels
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach compiled wheels to (e.g. v20261121-rust.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build_plaso_wheel:
+    name: Build plaso pure-Python wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build plaso wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-plaso
+          path: dist/*.whl
+
+  build_rust_linux:
+    name: Build _plaso_rust wheels (Linux x86_64 manylinux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Build manylinux wheels (cp310-cp313)
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          manylinux: 2_28
+          args: --release --manifest-path rust/Cargo.toml --out dist -i python3.10 python3.11 python3.12 python3.13
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-x86_64
+          path: dist/*.whl
+
+  build_rust_macos:
+    name: Build _plaso_rust wheels (macOS arm64, py${{ matrix.python-version }})
+    runs-on: macos-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build macOS wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --manifest-path rust/Cargo.toml --out dist --interpreter ${{ env.pythonLocation }}/bin/python3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-py${{ matrix.python-version }}
+          path: dist/*.whl
+
+  build_rust_windows:
+    name: Build _plaso_rust wheels (Windows x86_64, py${{ matrix.python-version }})
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Build Windows wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          args: --release --manifest-path rust/Cargo.toml --out dist --interpreter ${{ env.pythonLocation }}\python.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-windows-py${{ matrix.python-version }}
+          path: dist/*.whl
+
+  upload_release_assets:
+    name: Upload compiled wheels to GitHub Release
+    needs: [build_plaso_wheel, build_rust_linux, build_rust_macos, build_rust_windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List built wheels
+        run: ls -lh dist/
+      - name: Upload wheels to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" dist/*.whl --repo "${{ github.repository }}" --clobber
