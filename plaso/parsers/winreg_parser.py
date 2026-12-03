@@ -183,7 +183,7 @@ class WinRegistryParser(interface.FileObjectParser):
         """
         matching_plugin = None
 
-        logger.debug(f"Parsing Windows Registry key: {registry_key.path:s}")
+        logger.debug("Parsing Windows Registry key: %s", registry_key.path)
 
         normalized_key_path = self._NormalizeKeyPath(registry_key.path)
         if self._path_filter and self._path_filter.CheckPath(normalized_key_path):

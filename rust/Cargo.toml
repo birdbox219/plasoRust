@@ -1,0 +1,25 @@
+[package]
+name = "plaso_rust"
+version = "0.1.0"
+edition = "2021"
+description = "PyO3 Rust accelerator for Plaso storage, serialization, hashing, task merging, and timelining"
+
+[lib]
+name = "_plaso_rust"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = [] }
+serde_json = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+md-5 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

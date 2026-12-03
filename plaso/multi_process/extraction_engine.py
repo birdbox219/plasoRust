@@ -8,6 +8,7 @@ import os
 import time
 import traceback
 
+from acstore.containers import interface as containers_interface
 from dfvfs.lib import definitions as dfvfs_definitions
 from dfvfs.resolver import context
 from dfvfs.resolver import resolver as path_spec_resolver
@@ -21,6 +22,7 @@ from plaso.engine import timeliner
 from plaso.lib import definitions
 from plaso.lib import errors
 from plaso.lib import loggers
+from plaso.lib import rust_accel
 from plaso.multi_process import extraction_process
 from plaso.multi_process import logger
 from plaso.multi_process import merge_helpers
@@ -651,6 +653,109 @@ class ExtractionMultiProcessEngine(task_engine.TaskMultiProcessEngine):
 
         return number_of_containers
 
+    def _CanUseRustTaskEventDataMerge(self, storage_writer, task_storage_reader):
+        """Determines if a task's event_data can be merged in bulk via Rust."""
+        if not rust_accel.IsEnabled() or self._event_data_timeliner is None:
+            return False
+        store = getattr(storage_writer, "_store", None)
+        if store is None or getattr(store, "_rust_store", None) is None:
+            return False
+        if not getattr(task_storage_reader, "_path", None):
+            return False
+        return True
+
+    def _MergeTaskEventDataRust(self, storage_writer, merge_helper):
+        """Merges and timelines all event_data containers from a task SQLite file in Rust."""
+        rust_mod = rust_accel.GetRustModule()
+        master_store = storage_writer._store
+        master_rust_store = master_store._rust_store
+
+        # Flush any buffered Python writes so sequence numbers & SQLite rows align.
+        master_store._CommitWriteCache(self._CONTAINER_TYPE_EVENT_DATA)
+        master_store._CommitWriteCache(events.EventObject.CONTAINER_TYPE)
+
+        start_ed_seq = master_store._attribute_container_sequence_numbers[
+            self._CONTAINER_TYPE_EVENT_DATA
+        ]
+        start_ev_seq = master_store._attribute_container_sequence_numbers[
+            events.EventObject.CONTAINER_TYPE
+        ]
+
+        stream_id_map = merge_helper.GetStreamIdentifierMappings()
+        timeliner_cfg = self._event_data_timeliner.GetRustTimelinerConfig()
+        non_utc_stream_ids = self._event_data_timeliner.GetNonUTCStreamIdentifiers(
+            storage_writer, stream_ids=stream_id_map.values()
+        )
+
+        self._status = definitions.STATUS_INDICATOR_MERGING
+        result = rust_mod.merge_task_event_data(
+            master_rust_store,
+            merge_helper.task_storage_path,
+            start_ed_seq,
+            start_ev_seq,
+            stream_id_map,
+            timeliner_cfg,
+            non_utc_stream_ids,
+        )
+
+        master_store._attribute_container_sequence_numbers[
+            self._CONTAINER_TYPE_EVENT_DATA
+        ] = result.next_event_data_seq
+        master_store._attribute_container_sequence_numbers[
+            events.EventObject.CONTAINER_TYPE
+        ] = result.next_event_seq
+
+        for err_msg in result.error_messages:
+            logger.error(err_msg)
+
+        self._number_of_produced_event_data += result.merged_event_data
+        self._number_of_consumed_event_data += result.merged_event_data
+        self._number_of_produced_events += result.produced_events
+
+        self._event_data_timeliner.ApplyRustTimelineStats(
+            result.data_types_counts,
+            result.parsers_counts,
+            result.produced_events,
+        )
+
+        fallback_rows = result.get_fallback_rows()
+        if fallback_rows:
+            self._status = definitions.STATUS_INDICATOR_TIMELINING
+            serializer = master_store._serializer
+            for master_rowid, remapped_stream_id, raw_json_bytes in fallback_rows:
+                container = rust_mod.deserialize_event_data(
+                    raw_json_bytes,
+                    False,
+                    serializer._CONTAINERS_MANAGER.CreateAttributeContainer,
+                    serializer._ConvertJSONToValue,
+                    containers_interface.AttributeContainerIdentifier,
+                )
+                container.SetIdentifier(
+                    containers_interface.AttributeContainerIdentifier(
+                        name=self._CONTAINER_TYPE_EVENT_DATA,
+                        sequence_number=master_rowid,
+                    )
+                )
+                event_data_stream = None
+                if remapped_stream_id:
+                    stream_ident = containers_interface.AttributeContainerIdentifier()
+                    stream_ident.CopyFromString(remapped_stream_id)
+                    container.SetEventDataStreamIdentifier(stream_ident)
+                    event_data_stream = (
+                        storage_writer.GetAttributeContainerByIdentifier(
+                            self._CONTAINER_TYPE_EVENT_DATA_STREAM, stream_ident
+                        )
+                    )
+                self._event_data_timeliner.ProcessEventData(
+                    storage_writer, container, event_data_stream
+                )
+                self._number_of_produced_events += (
+                    self._event_data_timeliner.number_of_produced_events
+                )
+
+        self._status = definitions.STATUS_INDICATOR_RUNNING
+        return result.merged_event_data
+
     def _MergeTaskStorage(self, storage_writer, session_identifier):
         """Merges a task storage with the session storage.
 
@@ -724,8 +829,13 @@ class ExtractionMultiProcessEngine(task_engine.TaskMultiProcessEngine):
                     task_storage_reader = self._GetMergeTaskStorage(
                         self._task_storage_format, task
                     )
+                    use_rust_merge = self._CanUseRustTaskEventDataMerge(
+                        storage_writer, task_storage_reader
+                    )
                     self._task_merge_helper = merge_helpers.ExtractionTaskMergeHelper(
-                        task_storage_reader, task.identifier
+                        task_storage_reader,
+                        task.identifier,
+                        skip_event_data=use_rust_merge,
                     )
                     self._task_manager.SampleTaskStatus(task, "merge_started")
 
@@ -744,9 +854,16 @@ class ExtractionMultiProcessEngine(task_engine.TaskMultiProcessEngine):
                     self._task_merge_helper,
                     maximum_number_of_containers=self._maximum_number_of_containers,
                 )
-                merge_duration = time.time() - merge_duration
 
                 fully_merged = self._task_merge_helper.fully_merged
+                if fully_merged and getattr(
+                    self._task_merge_helper, "_skip_event_data", False
+                ):
+                    number_of_containers += self._MergeTaskEventDataRust(
+                        storage_writer, self._task_merge_helper
+                    )
+
+                merge_duration = time.time() - merge_duration
 
                 if merge_duration > 0.0 and number_of_containers > 0:
                     # Limit the number of attribute containers from a single task-based

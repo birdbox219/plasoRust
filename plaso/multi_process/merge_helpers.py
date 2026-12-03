@@ -125,3 +125,41 @@ class ExtractionTaskMergeHelper(BaseTaskMergeHelper):
         artifacts.WindowsEventLogMessageStringArtifact.CONTAINER_TYPE,
         artifacts.WindowsWevtTemplateEvent.CONTAINER_TYPE,
     )
+
+    _CONTAINER_TYPES_WITHOUT_EVENT_DATA = tuple(
+        ct for ct in _CONTAINER_TYPES if ct != events.EventData.CONTAINER_TYPE
+    )
+
+    def __init__(self, task_storage_reader, task_identifier, skip_event_data=False):
+        """Initializes an extraction task merge helper.
+
+        Args:
+          task_storage_reader (StorageReader): task storage reader.
+          task_identifier (str): identifier of the task that is merged.
+          skip_event_data (Optional[bool]): True if event_data containers will be
+              merged separately in bulk via the Rust task merger.
+        """
+        self._skip_event_data = skip_event_data
+        self.task_storage_path = getattr(task_storage_reader, "_path", None)
+        super().__init__(task_storage_reader, task_identifier)
+
+    def _GetAttributeContainers(self, task_storage_reader):
+        """Retrieves attribute containers to merge."""
+        container_types = (
+            self._CONTAINER_TYPES_WITHOUT_EVENT_DATA
+            if self._skip_event_data
+            else self._CONTAINER_TYPES
+        )
+        for container_type in container_types:
+            yield from task_storage_reader.GetAttributeContainers(container_type)
+
+        self.fully_merged = True
+
+    def GetStreamIdentifierMappings(self):
+        """Returns a dict mapping task event_data_stream IDs to master IDs."""
+        prefix = f"{events.EventDataStream.CONTAINER_TYPE:s}."
+        return {
+            k: v.CopyToString()
+            for k, v in self._container_identifier_mappings.items()
+            if k.startswith(prefix)
+        }

@@ -185,6 +185,11 @@ class WindowsRegistryKeyWithValuesFilter(BaseWindowsRegistryKeyFilter):
         """
         super().__init__()
         self._value_names = frozenset(value_names)
+        # Check longer, more selective names first (e.g. "MRUListEx" before "0").
+        self._ordered_value_names = tuple(
+            sorted(self._value_names, key=lambda n: (-len(n), n))
+        )
+        self._min_values = len(self._ordered_value_names)
 
     def Match(self, registry_key):
         """Determines if a Windows Registry key matches the filter.
@@ -195,10 +200,15 @@ class WindowsRegistryKeyWithValuesFilter(BaseWindowsRegistryKeyFilter):
         Returns:
           bool: True if the keys match.
         """
-        value_names = frozenset(
-            [registry_value.name for registry_value in registry_key.GetValues()]
-        )
-        return self._value_names.issubset(value_names)
+        if registry_key.number_of_values < self._min_values:
+            return False
+
+        for value_name in self._ordered_value_names:
+            registry_value = registry_key.GetValueByName(value_name)
+            if registry_value is None or registry_value.name != value_name:
+                return False
+
+        return True
 
 
 class WindowsRegistryPlugin(plugins.BasePlugin):

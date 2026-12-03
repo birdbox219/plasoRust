@@ -5,6 +5,7 @@ import pdb
 import threading
 import time
 
+from acstore.containers import interface as containers_interface
 from dfvfs.lib import definitions as dfvfs_definitions
 from dfvfs.resolver import resolver as path_spec_resolver
 
@@ -18,6 +19,7 @@ from plaso.engine import timeliner
 from plaso.engine import worker
 from plaso.lib import definitions
 from plaso.lib import errors
+from plaso.lib import rust_accel
 from plaso.parsers import mediator as parsers_mediator
 
 
@@ -153,12 +155,98 @@ class SingleProcessEngine(engine.BaseEngine):
                 )
                 parser_mediator.ProduceWarning(warning_message, file_system_path_spec)
 
+    def _ProcessEventDataRust(self):
+        """Generates events from stored event_data directly in Rust."""
+        rust_mod = rust_accel.GetRustModule()
+        store = self._storage_writer._store
+        rust_store = store._rust_store
+
+        store._CommitWriteCache(events.EventData.CONTAINER_TYPE)
+        store._CommitWriteCache(events.EventObject.CONTAINER_TYPE)
+        rust_store.flush_all()
+
+        if not store._HasTable(events.EventData.CONTAINER_TYPE):
+            return
+
+        start_rowid = getattr(self._storage_writer, "_first_written_event_data_index", 0) + 1
+        is_zlib = store.compression_format == definitions.COMPRESSION_FORMAT_ZLIB
+        timeliner_cfg = self._event_data_timeliner.GetRustTimelinerConfig()
+        non_utc_stream_ids = self._event_data_timeliner.GetNonUTCStreamIdentifiers(
+            self._storage_writer
+        )
+
+        result = rust_store.timeline_stored_event_data(
+            start_rowid, is_zlib, timeliner_cfg, non_utc_stream_ids
+        )
+
+        store._attribute_container_sequence_numbers[
+            events.EventObject.CONTAINER_TYPE
+        ] += result.produced_events
+
+        self._number_of_consumed_event_data += result.processed_event_data
+        self._number_of_produced_events += result.produced_events
+        self._event_data_timeliner.ApplyRustTimelineStats(
+            result.data_types_counts,
+            result.parsers_counts,
+            result.produced_events,
+        )
+
+        fallback_rows = result.get_fallback_rows()
+        if fallback_rows:
+            serializer = store._serializer
+            for rowid, raw_json_bytes in fallback_rows:
+                if self._abort:
+                    break
+                event_data = rust_mod.deserialize_event_data(
+                    raw_json_bytes,
+                    False,
+                    serializer._CONTAINERS_MANAGER.CreateAttributeContainer,
+                    serializer._ConvertJSONToValue,
+                    containers_interface.AttributeContainerIdentifier,
+                )
+                event_data.SetIdentifier(
+                    containers_interface.AttributeContainerIdentifier(
+                        name=events.EventData.CONTAINER_TYPE,
+                        sequence_number=rowid,
+                    )
+                )
+                event_data_stream_identifier = event_data.GetEventDataStreamIdentifier()
+                event_data_stream = None
+                if event_data_stream_identifier:
+                    event_data_stream = (
+                        self._storage_writer.GetAttributeContainerByIdentifier(
+                            self._CONTAINER_TYPE_EVENT_DATA_STREAM,
+                            event_data_stream_identifier,
+                        )
+                    )
+                self._event_data_timeliner.ProcessEventData(
+                    self._storage_writer, event_data, event_data_stream
+                )
+                self._number_of_produced_events += (
+                    self._event_data_timeliner.number_of_produced_events
+                )
+
     def _ProcessEventData(self):
         """Generate events from event data."""
         if self._processing_profiler:
             self._processing_profiler.StartTiming("process_event_data")
 
         self._status = definitions.STATUS_INDICATOR_TIMELINING
+
+        store = getattr(self._storage_writer, "_store", None)
+        if (
+            rust_accel.IsEnabled()
+            and store is not None
+            and getattr(store, "_rust_store", None) is not None
+        ):
+            self._ProcessEventDataRust()
+            if self._abort:
+                self._status = definitions.STATUS_INDICATOR_ABORTED
+            else:
+                self._status = definitions.STATUS_INDICATOR_COMPLETED
+            if self._processing_profiler:
+                self._processing_profiler.StopTiming("process_event_data")
+            return
 
         if self._processing_profiler:
             self._processing_profiler.StartTiming("get_event_data")

@@ -14,6 +14,7 @@ from plaso.containers import events
 from plaso.containers import warnings
 from plaso.engine import yaml_timeliner_file
 from plaso.lib import definitions
+from plaso.lib import rust_accel
 
 
 class EventDataTimeliner:
@@ -53,6 +54,7 @@ class EventDataTimeliner:
         self._place_holder_event = set()
         self._preferred_time_zone = None
         self._preferred_year = preferred_year
+        self._rust_config = None
         self._time_zone_per_path_spec = None
         self._time_zones_per_hint = {}
 
@@ -565,6 +567,102 @@ class EventDataTimeliner:
                     storage_writer, event_data, warning_message
                 )
 
+    def ApplyRustTimelineStats(
+        self, data_types_counts, parsers_counts, produced_events
+    ):
+        """Applies aggregated event counts produced by the Rust timeliner.
+
+        Args:
+          data_types_counts (dict[str, int]): event counts keyed by data_type.
+          parsers_counts (dict[str, int]): event counts keyed by parser name.
+          produced_events (int): total number of events produced.
+        """
+        for data_type, count in data_types_counts.items():
+            if data_type:
+                self.data_types_counter[data_type] += count
+        if produced_events:
+            self.data_types_counter["total"] += produced_events
+
+        for parser_name, count in parsers_counts.items():
+            if parser_name:
+                self.parsers_counter[parser_name] += count
+        if produced_events:
+            self.parsers_counter["total"] += produced_events
+
+    def GetNonUTCStreamIdentifiers(self, storage_writer, stream_ids=None):
+        """Determines which event_data_stream identifiers map to non-UTC timezones.
+
+        Args:
+          storage_writer (StorageWriter): storage writer.
+          stream_ids (Optional[iterable[str]]): specific stream identifier strings to
+              inspect, or None to inspect all stored event_data_stream containers.
+
+        Returns:
+          set[str]: stream identifier strings whose system configuration timezone is
+              not UTC (so local-time events on those streams fall back to Python).
+        """
+        if not self._time_zone_per_path_spec:
+            return set()
+
+        non_utc = set()
+        if stream_ids is not None:
+            from acstore.containers import interface as ac_interface  # pylint: disable=import-outside-toplevel
+
+            for sid in stream_ids:
+                ident = ac_interface.AttributeContainerIdentifier()
+                ident.CopyFromString(sid)
+                stream = storage_writer.GetAttributeContainerByIdentifier(
+                    events.EventDataStream.CONTAINER_TYPE, ident
+                )
+                if stream and stream.path_spec:
+                    try:
+                        tz = self._GetTimeZoneByPathSpec(stream.path_spec)
+                    except pytz.UnknownTimeZoneError:
+                        non_utc.add(sid)
+                        continue
+                    if tz and tz != pytz.UTC:
+                        non_utc.add(sid)
+        else:
+            for stream in storage_writer.GetAttributeContainers(
+                events.EventDataStream.CONTAINER_TYPE
+            ):
+                if stream.path_spec:
+                    sid = stream.GetIdentifier().CopyToString()
+                    try:
+                        tz = self._GetTimeZoneByPathSpec(stream.path_spec)
+                    except pytz.UnknownTimeZoneError:
+                        non_utc.add(sid)
+                        continue
+                    if tz and tz != pytz.UTC:
+                        non_utc.add(sid)
+        return non_utc
+
+    def GetRustTimelinerConfig(self):
+        """Builds or returns the cached RustTimelinerConfig instance.
+
+        Returns:
+          RustTimelinerConfig: config object or None if Rust accelerator is disabled.
+        """
+        rust_mod = rust_accel.GetRustModule()
+        if rust_mod is None:
+            return None
+
+        default_utc = (
+            self._preferred_time_zone is None
+            or self._preferred_time_zone == pytz.UTC
+        )
+        if self._rust_config is None:
+            mappings = {
+                dt: list(attrs.items())
+                for dt, attrs in self._attribute_mappings.items()
+            }
+            self._rust_config = rust_mod.RustTimelinerConfig(
+                mappings, set(self._place_holder_event), default_utc
+            )
+        else:
+            self._rust_config.set_default_utc_local_time(default_utc)
+        return self._rust_config
+
     def SetPreferredTimeZone(self, time_zone_string):
         """Sets the preferred time zone for zone-less date and time values.
 
@@ -584,3 +682,7 @@ class EventDataTimeliner:
                 raise ValueError(f"Unsupported time zone: {time_zone_string!s}")
 
         self._preferred_time_zone = time_zone
+        if self._rust_config is not None:
+            self._rust_config.set_default_utc_local_time(
+                time_zone is None or time_zone == pytz.UTC
+            )

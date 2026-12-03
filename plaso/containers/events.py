@@ -8,6 +8,8 @@ from acstore.containers import manager
 
 from dfdatetime import interface as dfdatetime_interface
 
+from plaso.lib import rust_accel
+
 
 def CalculateEventDataStreamHashAttributes(event_data_stream):
     """Calculates the event data stream portion of the event values hash.
@@ -66,6 +68,18 @@ def CalculateEventValuesHash(
     Raises:
       RuntimeError: if the event values hash cannot be determined.
     """
+    rust_mod = rust_accel.GetRustModule()
+    if rust_mod is not None:
+        if event_data_stream and event_data_stream_attributes is None:
+            event_data_stream_attributes = CalculateEventDataStreamHashAttributes(
+                event_data_stream
+            )
+        return rust_mod.calculate_event_values_hash(
+            event_data,
+            dfdatetime_interface.DateTimeValues,
+            event_data_stream_attributes,
+        )
+
     attributes = [f"data_type: {event_data.data_type:s}"]
 
     for attribute_name, attribute_value in sorted(event_data.GetAttributes()):

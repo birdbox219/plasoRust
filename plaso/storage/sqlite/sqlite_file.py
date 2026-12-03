@@ -2,15 +2,70 @@
 
 import ast
 import json
+import os
 import sqlite3
 import zlib
 
 from acstore import sqlite_store
 from acstore.containers import interface as containers_interface
 
+from dfdatetime import interface as dfdatetime_interface
+
 from plaso.containers import events
 from plaso.lib import definitions
+from plaso.lib import rust_accel
 from plaso.serializer import json_serializer
+
+
+class _RustCursorAdapter:
+    """Thin DB-API 2.0 cursor adapter backed by ``plaso._rust.RustSQLiteStore``."""
+
+    def __init__(self, rust_store):
+        self._store = rust_store
+        self._rows = []
+        self._index = 0
+
+    def execute(self, query, parameters=None):
+        """Executes a SQL query against the underlying RustSQLiteStore."""
+        self._rows = self._store.execute_query(query, parameters)
+        self._index = 0
+        return self
+
+    def fetchone(self):
+        """Returns the next row from the most recent query or None."""
+        if self._index < len(self._rows):
+            row = self._rows[self._index]
+            self._index += 1
+            return row
+        return None
+
+    def fetchall(self):
+        """Returns all remaining rows from the most recent query."""
+        if self._index == 0:
+            rows = self._rows
+        else:
+            rows = self._rows[self._index :]
+        self._index = len(self._rows)
+        return rows
+
+
+class _RustConnectionAdapter:
+    """Thin DB-API 2.0 connection adapter backed by ``plaso._rust.RustSQLiteStore``."""
+
+    def __init__(self, rust_store):
+        self._store = rust_store
+
+    def cursor(self):
+        """Creates a new cursor adapter sharing the RustSQLiteStore connection."""
+        return _RustCursorAdapter(self._store)
+
+    def commit(self):
+        """Flushes and commits buffered writes."""
+        self._store.commit()
+
+    def close(self):
+        """Flushes and closes the underlying SQLite connection."""
+        self._store.close()
 
 
 class SQLiteStorageFile(sqlite_store.SQLiteAttributeContainerStore):
@@ -41,6 +96,7 @@ class SQLiteStorageFile(sqlite_store.SQLiteAttributeContainerStore):
     def __init__(self):
         """Initializes a SQLite-based storage file."""
         super().__init__()
+        self._rust_store = None
         self._serializer = json_serializer.JSONAttributeContainerSerializer
         self._serializers_profiler = None
 
@@ -85,12 +141,35 @@ class SQLiteStorageFile(sqlite_store.SQLiteAttributeContainerStore):
                 container_type, column_names, row, first_column_index
             )
 
+        rust_mod = rust_accel.GetRustModule()
+        if (
+            rust_mod is not None
+            and container_type == self._CONTAINER_TYPE_EVENT_DATA
+            and not self._storage_profiler
+            and not self._serializers_profiler
+        ):
+            raw_cell = row[first_column_index]
+            if not raw_cell:
+                return None
+            if isinstance(raw_cell, str):
+                raw_cell = raw_cell.encode("utf-8")
+            is_zlib = self.compression_format == definitions.COMPRESSION_FORMAT_ZLIB
+            return rust_mod.deserialize_event_data(
+                raw_cell,
+                is_zlib,
+                self._serializer._CONTAINERS_MANAGER.CreateAttributeContainer,
+                self._serializer._ConvertJSONToValue,
+                containers_interface.AttributeContainerIdentifier,
+            )
+
         if self.compression_format == definitions.COMPRESSION_FORMAT_ZLIB:
             compressed_data = row[first_column_index]
             serialized_data = zlib.decompress(compressed_data)
         else:
             compressed_data = b""
             serialized_data = row[first_column_index]
+            if isinstance(serialized_data, str):
+                serialized_data = serialized_data.encode("utf-8")
 
         if self._storage_profiler:
             self._storage_profiler.Sample(
@@ -298,6 +377,45 @@ class SQLiteStorageFile(sqlite_store.SQLiteAttributeContainerStore):
             )
             container.SetIdentifier(identifier)
 
+            rust_mod = rust_accel.GetRustModule()
+            if (
+                rust_mod is not None
+                and self._rust_store is not None
+                and container.CONTAINER_TYPE == self._CONTAINER_TYPE_EVENT_DATA
+            ):
+                try:
+                    raw_len, stored_len = (
+                        self._rust_store.serialize_and_enqueue_event_data(
+                            container,
+                            dfdatetime_interface.DateTimeValues,
+                            containers_interface.AttributeContainerIdentifier,
+                            self._serializer._ConvertValueToJSON,
+                        )
+                    )
+                except ValueError:
+                    is_zlib = (
+                        self.compression_format == definitions.COMPRESSION_FORMAT_ZLIB
+                    )
+                    serialized_data = self._SerializeAttributeContainer(container)
+                    raw_len = len(serialized_data)
+                    if is_zlib:
+                        blob = rust_mod.compress_zlib(serialized_data)
+                        stored_len = len(blob)
+                    else:
+                        blob = serialized_data
+                        stored_len = 0
+                    self._rust_store.enqueue_event_data_blob(blob)
+
+                if self._storage_profiler:
+                    self._storage_profiler.Sample(
+                        "write_new",
+                        "write",
+                        container.CONTAINER_TYPE,
+                        raw_len,
+                        stored_len,
+                    )
+                return
+
             serialized_data = self._SerializeAttributeContainer(container)
 
             if self.compression_format == definitions.COMPRESSION_FORMAT_ZLIB:
@@ -323,6 +441,72 @@ class SQLiteStorageFile(sqlite_store.SQLiteAttributeContainerStore):
                 container.CONTAINER_TYPE, column_names, values
             )
             self._CacheAttributeContainerByIndex(container, next_sequence_number - 1)
+
+    def Close(self):
+        """Closes the storage file."""
+        try:
+            super().Close()
+        finally:
+            self._rust_store = None
+
+    def Open(self, path=None, read_only=True, **unused_kwargs):
+        """Opens the storage file, using RustSQLiteStore when enabled."""
+        rust_mod = rust_accel.GetRustModule()
+        if rust_mod is None:
+            super().Open(path=path, read_only=read_only, **unused_kwargs)
+            return
+
+        if self._is_open:
+            raise OSError("Attribute container store already opened.")
+
+        if not path:
+            raise ValueError("Missing path.")
+
+        abs_path = os.path.abspath(path)
+        is_zlib = self.compression_format == definitions.COMPRESSION_FORMAT_ZLIB
+        rust_store = rust_mod.RustSQLiteStore(
+            abs_path, read_only=read_only, compress_zlib=is_zlib
+        )
+
+        self._rust_store = rust_store
+        self._connection = _RustConnectionAdapter(rust_store)
+        self._cursor = self._connection.cursor()
+        self._is_open = True
+        self._read_only = read_only
+
+        try:
+            if read_only:
+                self._ReadAndCheckStorageMetadata(check_readable_only=True)
+            else:
+                if not self._HasTable("metadata"):
+                    self._WriteMetadata()
+                else:
+                    self._ReadAndCheckStorageMetadata()
+                    self._UpdateStorageMetadataFormatVersion()
+
+                self._connection.commit()
+
+            rust_store.set_compression(
+                self.compression_format == definitions.COMPRESSION_FORMAT_ZLIB, 3
+            )
+
+            for container_type in self._containers_manager.GetContainerTypes():
+                next_sequence_number = self._GetNumberOfAttributeContainerRows(
+                    container_type
+                )
+                self._SetAttributeContainerNextSequenceNumber(
+                    container_type, next_sequence_number
+                )
+        except Exception:
+            try:
+                rust_store.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
+            self._rust_store = None
+            self._connection = None
+            self._cursor = None
+            self._is_open = False
+            raise
 
     def GetAttributeContainerByIndex(self, container_type, index):
         """Retrieves a specific attribute container.

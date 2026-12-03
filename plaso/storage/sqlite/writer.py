@@ -121,6 +121,12 @@ class SQLiteStorageWriter(writer.StorageWriter):
 
         self._store = sqlite_file.SQLiteStorageFile()
 
+        if (
+            self._storage_type == definitions.STORAGE_TYPE_TASK
+            and sqlite_file.rust_accel.IsEnabled()
+        ):
+            self._store.compression_format = definitions.COMPRESSION_FORMAT_NONE
+
         if self._serializers_profiler:
             self._store.SetSerializersProfiler(self._serializers_profiler)
 

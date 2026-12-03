@@ -57,6 +57,9 @@ class MRUListStringRegistryKeyFilter(interface.WindowsRegistryKeyWithValuesFilte
         Returns:
           bool: True if the Windows Registry key matches the filter.
         """
+        if not super().Match(registry_key):
+            return False
+
         key_path = registry_key.path.upper()
 
         # Prevent this filter matching non-string MRUList values.
@@ -64,7 +67,7 @@ class MRUListStringRegistryKeyFilter(interface.WindowsRegistryKeyWithValuesFilte
             if key_path.endswith(ignore_key_path_suffix):
                 return False
 
-        return super().Match(registry_key)
+        return True
 
 
 class BaseMRUListWindowsRegistryPlugin(
